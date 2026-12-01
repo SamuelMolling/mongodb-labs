@@ -1,7 +1,7 @@
 # 🚀 ML Model Deployment and Serving Platform
 
 A platform for **deploying, versioning and serving ML models** on MongoDB:
-a **registry** with immutable versions, **promotion as a transaction**,
+a **registry** with immutable versions, **promotion as one atomic update**,
 **propagation through change streams**, **canary and shadow routing**, and
 **evidence in a time series collection** that the platform uses to notice when
 a model is wrong without ever returning an error.
@@ -12,8 +12,8 @@ know it stopped being right*. That is a control plane, and it has four jobs:
 
 | Job | Usually a separate system | Here |
 |---|---|---|
-| **Registry**: every model, version, artifact and the metrics that justified it | a registry service | `models`, `model_versions` + GridFS |
-| **Promotion**: move a version between stages, fully or not at all | scripts + hope | one multi-document transaction + optimistic lock |
+| **Registry**: every model, version, artifact and the metrics that justified it | a registry service | `models`, `model_versions` (+ GridFS here; object storage in production) |
+| **Promotion**: change what a deployment serves, fully or not at all | scripts + hope | one conditional `findOneAndUpdate` on one document |
 | **Propagation**: get the new state to every serving node, recover when one missed it | a config store + a message bus | a change stream on `deployments` + revision check |
 | **Observation**: what each version predicted, how fast, and whether its inputs still look like training | a metrics database | `inference_log` time series + aggregations |
 
@@ -26,15 +26,15 @@ lab puts all four on one cluster.
 
 | Capability | MongoDB feature |
 |---|---|
-| Promotion is all-or-nothing | multi-document transaction (archive → promote → route → audit) |
+| Promotion is all-or-nothing, **without a transaction** | **single-document atomicity**: routes, revision, `previous` and the history entry change in one `findOneAndUpdate` |
 | Concurrent promotions can't silently overwrite each other | `revision` filter in the update (optimistic lock) → 409 |
-| At most one production version per model, even for hand-run scripts | **partial unique index** `{ modelId: 1 }` where `stage: "production"` |
-| A version without a digest can't be registered | `$jsonSchema` validator |
-| Live weights always sum to 100% | `$jsonSchema` + `$expr` validator on `deployments` |
-| One audit record per revision, no forks | unique `{ deploymentId: 1, revision: -1 }` |
+| At most one production version per model, even for hand-run scripts | `$expr` validator on `deployments`: at most one `primary` route |
+| Primary + canary always sum to 100% | same `$expr` validator |
+| A version without a digest can't be registered | `$jsonSchema` validator; versions are never updated after that |
+| Audit trail that can't disagree with the state | history embedded in the deployment, bounded with `$push` + `$slice` |
 | Serving nodes learn about changes without polling | **change stream** with `fullDocument: "updateLookup"` |
 | Node down past the oplog window recovers | resume token dropped on `ChangeStreamHistoryLost`, full resync |
-| Weights in the cluster | **GridFS** bucket `artifacts` (or a local dir standing in for S3) |
+| Artifacts addressed by URI + SHA-256, verified before serving | registry entry; bytes in **GridFS** here so the lab needs nothing but a cluster (`ARTIFACT_STORE=file` stands in for S3/GCS/Blob, which is what production should use) |
 | Fleet convergence ("is everyone on revision 12?") | heartbeat docs + **TTL index** on `lastSeen` |
 | Prediction evidence | **time series collection**, `metaField: { deploymentId, versionId, mode }` |
 | p50 / p95 / p99 latency per version | **`$percentile`** (7.0+, approximate) |
@@ -56,16 +56,15 @@ lab puts all four on one cluster.
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ CONTROL PLANE (Node, :4030)                                               │
 │                                                                           │
-│  register   version number from an $inc counter, stage "staging"          │
+│  register   immutable version; number from an $inc counter                │
 │                                                                           │
 │  promote / canary / shadow / rollback  — ONE shape for all of them:       │
-│    withTransaction {                                                      │
-│      deployments.revision == expectedRevision ?   else 409                │
-│      model_versions: production → archived, target → production           │
-│      deployments:    routes = …, $inc revision                            │
-│      deployment_history.insertOne({ revision, action, routes, actor })    │
-│    }                                                                      │
-│    then: partial unique index · $jsonSchema · $expr hold the state valid  │
+│    deployments.findOneAndUpdate(                                          │
+│      { _id, revision: expectedRevision },        no match → 409           │
+│      { $set: { routes, previous }, $inc: { revision: 1 },                 │
+│        $push: { history: { $each: [entry], $slice: -100 } } })            │
+│    one document, one atomic write, no transaction                         │
+│    then: $jsonSchema + $expr (one primary, weights = 100%) hold the state │
 │                                                                           │
 │  observe    $percentile · $facet/$bucket → PSI · $lookup outcomes         │
 │  monitor    every 60s → alerts   (time series can't be watched)           │
@@ -111,14 +110,15 @@ POST /predict/churn-classifier  { features, routingKey: "user-42" }
 
 ```js
 models              { _id: "churn-classifier", owner, task, description, lastVersion }
-model_versions      { _id, modelId, version, stage: none|staging|production|archived,
+model_versions      { _id, modelId, version,                         // immutable, never updated
                       artifact { uri, sha256, bytes, format }, inputSchema[], output { threshold },
                       metrics { auc, logloss, positiveRate, … }, trainingRef {},
-                      baseline { <feature>: { edges[], ratios[], outOfRange } },
-                      registeredAt, promotedAt?, archivedAt? }
-deployments         { _id: "churn-classifier/prod", modelId, routes: [{ versionId, weight, mode }],
-                      revision, updatedAt, updatedBy }
-deployment_history  { deploymentId, revision, action, versionId, routes, previousRoutes, actor, note, at }
+                      baseline { <feature>: { edges[], ratios[], outOfRange } }, registeredAt }
+deployments         { _id: "churn-classifier/prod", modelId,      // the ONLY mutable state
+                      routes: [{ versionId, version, weight, mode: primary|canary|shadow }],
+                      revision, previous { versionId, version },
+                      history: [{ revision, action, versionId, version, routes, actor, note, at }],  // last 100
+                      updatedAt, updatedBy }
 serving_nodes       { _id: nodeId, url, lastSeen, startedAt, deployments: [{ deploymentId, revision,
                       versions, status, lastError }], stats {} }
 inference_log  (TS) { ts, meta { deploymentId, versionId, mode }, predictionId, routingKey,
@@ -127,6 +127,11 @@ outcomes            { _id: predictionId, label, observedAt }
 alerts              { _id: "<dep>|<version>|<check>|<feature>", check, level, value, message,
                       status: open|resolved, firstSeen, lastSeen }
 ```
+
+Versions have no `stage`. Whether a version is in production is a property
+of a deployment, not of the version, so it lives in exactly one place: the
+`primary` route. Nothing else can disagree with it, which is why changing it
+needs no transaction.
 
 `baseline` looks like metadata. It is the reference the drift check compares
 against, and without it the platform has no definition of "normal". The
@@ -138,10 +143,9 @@ upper)`, anything outside → `out_of_range`), and both smoke suites pin that.
 | Collection | Index / validator | Why |
 |---|---|---|
 | `model_versions` | `{ modelId: 1, version: 1 }` unique | version numbers can't repeat |
-| `model_versions` | `{ modelId: 1 }` unique, **partial** `stage: "production"` | one production version, enforced by the database |
 | `model_versions` | `$jsonSchema`: `sha256` matches `^[a-f0-9]{64}$`, `inputSchema`, `baseline` required | a version that can't be verified can't exist |
-| `deployments` | `$jsonSchema` per route + `$expr` on the sum of live weights | 100% means 100% |
-| `deployment_history` | `{ deploymentId: 1, revision: -1 }` unique | the audit trail can't fork |
+| `deployments` | `$jsonSchema` per route, `history` capped at 100 | bounded document |
+| `deployments` | `$expr`: ≤ 1 primary, ≤ 1 canary, ≤ 1 shadow; primary + canary = 10,000 | one production version, 100% means 100%, for every writer |
 | `serving_nodes` | `{ lastSeen: 1 }`, `expireAfterSeconds: 120` | dead nodes disappear on their own |
 | `inference_log` | time series, `granularity: "seconds"`, `expireAfterSeconds: 7d` | evidence, compressed, with retention |
 | `inference_log` | `{ "meta.deploymentId": 1, "meta.versionId": 1, ts: -1 }` | per-version windows |
@@ -150,11 +154,10 @@ upper)`, anything outside → `out_of_range`), and both smoke suites pin that.
 
 | Limit | Consequence in this design |
 |---|---|
-| No writes inside a transaction | promotion never touches `inference_log`: the log is evidence, not state |
 | No change streams | alerting is a scheduled job writing to `alerts` (a regular collection, which *can* be watched) |
 | Smaller max document size than regular collections | features and outputs only; large payloads would go to object storage with a reference |
 
-`make e2e` proves the first two against your cluster.
+`make e2e` proves the change-stream limit against your cluster.
 
 ---
 
@@ -164,7 +167,7 @@ upper)`, anything outside → `out_of_range`), and both smoke suites pin that.
 
 - Node.js 20+
 - Python 3.10+
-- MongoDB **7.0+ replica set**: transactions and change streams need one, and
+- MongoDB **7.0+ replica set**: change streams need one, and
   `$percentile` needs 7.0. Atlas M0 works. **Atlas Flex clusters don't support
   change streams**, so serving nodes can't run against Flex.
 
@@ -183,7 +186,7 @@ compete with `knowledge-base` or `support-chatbot` for the M0 search index quota
 cd model-serving
 make install
 # edit .env — MONGODB_URI
-make setup        # collections + indexes + v1 (logreg) in production + v2 (gbt) in staging
+make setup        # collections + indexes + v1 (logreg) as primary + v2 (gbt) registered
 make dev          # control plane :4030 · UI :3030 · serving nodes :8031 and :8032
 make load         # in a second terminal
 ```
@@ -200,7 +203,7 @@ Open http://localhost:3030 and click `churn-classifier`.
 | `make promote V=2` | promote v2 to 100% |
 | `make canary V=2 PCT=10` | canary v2 at 10% (`PCT=0` stops it) |
 | `make shadow V=3` / `V=off` | shadow v3 / remove the shadow |
-| `make rollback` | promote the most recently archived version |
+| `make rollback` | promote `previous` (the primary before the last promotion) |
 | `make dev` | everything, in one terminal |
 | `make serve-one PORT=8033` | one more serving node (watch the fleet grow) |
 | `make load RPS=10 DRIFT=0.6 NULL_FEATURE=tenure_days` | traffic with knobs |
@@ -224,7 +227,7 @@ Click **Canary 10%** on v2 (or `make canary V=2 PCT=10`).
 
 Watch the fleet table: both nodes report the new revision on their next
 heartbeat (every 5 s). The change itself reaches them in milliseconds, pushed
-through the change stream when the transaction commits; the node logs show
+through the change stream when the update commits; the node logs show
 `update event -> applied`. Then watch
 **Requests per minute**: v2 gets ~10%.
 
@@ -323,10 +326,9 @@ them can check it.)
 
 ### 6. Rollback is just a promotion
 
-Promote v2, then click **Roll back**. History shows `rollback` as its own
-action, but it runs the same transaction, with the target filter widened from
-`staging` to `archived`. There is no separate rollback path to rot from
-disuse.
+Promote v2, then click **Roll back to v1**. History shows `rollback` as its
+own action, but it is the same single update as a promotion, with `previous`
+as the target. There is no separate rollback path to rot from disuse.
 
 ---
 
@@ -342,11 +344,11 @@ Control plane, `:4030`. Every mutation takes `expectedRevision`.
 | POST | `/api/models/:id/versions` | manifest | What `scripts/register.js` calls internally |
 | GET | `/api/models/:id/versions/:vid` | | Full version, baseline included |
 | GET | `/api/deployments/:model/:env` | | Routes labelled with version numbers |
-| POST | `…/promote` | `{ versionId, expectedRevision }` | staging → production, 100% |
+| POST | `…/promote` | `{ versionId, expectedRevision }` | version becomes the primary at 100%; old primary becomes `previous` |
 | POST | `…/canary` | `{ versionId, weight, expectedRevision }` | `weight` in basis points (1000 = 10%), max 9900; `0` stops |
 | POST | `…/shadow` | `{ versionId \| null, expectedRevision }` | |
-| POST | `…/rollback` | `{ expectedRevision }` | promotes the latest archived version |
-| GET | `…/history` | | One record per revision |
+| POST | `…/rollback` | `{ expectedRevision }` | promotes `previous` |
+| GET | `…/history` | | Last 100 changes, newest first (embedded in the deployment) |
 | GET | `…/fleet` | | Nodes, their revision, `converged` |
 | GET | `…/metrics?minutes=` | | Per version + mode: n, p50/p95/p99, flag rate vs training |
 | GET | `…/timeline?minutes=` | | Per minute, per version |
@@ -382,7 +384,7 @@ make smoke     # offline: no cluster, no network
 make e2e       # against your cluster, in a throwaway database
 ```
 
-**`make smoke`** runs 53 Node checks and 19 Python tests: route arithmetic,
+**`make smoke`** runs 63 Node checks and 19 Python tests: route arithmetic,
 deterministic assignment (with the **same pinned vectors in both languages**
 and a test that runs two Python processes with different `PYTHONHASHSEED`),
 PSI, `$bucket` bin semantics on both sides, pipeline and validator shapes,
@@ -392,11 +394,12 @@ verification (tampered artifact, corrupted cache), the revision rule in
 and the request path (shadow shares the `predictionId` and never answers).
 
 **`make e2e`** is where the database has to agree: replica set and 7.0+,
-transactions, the promotion race, the partial unique index rejecting a raw
-`updateMany`, both validators rejecting raw writes, canary bounds, rollback,
-history without gaps, `$percentile`, `$bucket` with out-of-range values, the
-`$lookup` join, the two time series limits (each **should** fail), and change
-stream latency. It creates `<MONGODB_DATABASE>_e2e` and drops it at the end.
+single-update promotion with its history entry, the promotion race, the
+`$expr` validator rejecting a raw write with two primaries or a bad weight sum,
+the `$jsonSchema` validator rejecting a version without a digest, canary
+bounds, rollback, history without gaps, `$percentile`, `$bucket` with
+out-of-range values, the `$lookup` join, the time series change-stream limit
+(it **should** fail), and change stream latency. It creates `<MONGODB_DATABASE>_e2e` and drops it at the end.
 
 ---
 
@@ -424,7 +427,7 @@ promote a model.
 
 Deliberately out of scope, so the control plane stays legible:
 
-- **No authentication.** The actor in `deployment_history` comes from an
+- **No authentication.** The actor in the deployment history comes from an
   `X-Actor` header. The audit trail has the right *shape*; in production the
   value comes from a verified session, and promotion needs an approval step.
 - **One environment.** Deployments are `<model>/prod`. Staging environments,
@@ -456,6 +459,7 @@ model-serving/
 │   ├── scripts/
 │   │   ├── schema.js               validators + indexes as data
 │   │   ├── apply-schema.js         idempotent apply (setup-db + e2e)
+│   │   ├── migrate.js              one-time upgrade from the stage-based first version
 │   │   ├── setup-db.js             make db
 │   │   ├── register.js             manifest → registerVersion()
 │   │   ├── deploy.js               promote / canary / shadow / rollback by version number
@@ -466,7 +470,7 @@ model-serving/
 │       ├── index.js                connect + listen + monitor
 │       ├── config.js               every behavioural number
 │       ├── db.js                   client, APP_NAME, collection names
-│       ├── registry.js             versions + every deployment change (transactions)
+│       ├── registry.js             versions + every deployment change (one atomic update each)
 │       ├── routing.js              route arithmetic + bucketFor (pure)
 │       ├── drift.js                contract + $bucket pipeline + PSI (pure)
 │       ├── observe.js              metrics, timeline, drift, accuracy, fleet

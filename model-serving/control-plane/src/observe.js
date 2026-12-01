@@ -2,6 +2,7 @@ import { Collections, getDB } from "./db.js";
 import { tuning } from "./config.js";
 import { buildDriftPipeline, summarizeDrift } from "./drift.js";
 import { getDeployment, toObjectId } from "./registry.js";
+import { roleIn } from "./routing.js";
 import { notFound } from "./errors.js";
 
 /**
@@ -62,12 +63,15 @@ export function buildTimelinePipeline(deploymentId, since) {
   ];
 }
 
-async function versionLabels(ids) {
+async function versionLabels(ids, deploymentId) {
   const oids = [...new Set(ids)].filter(Boolean).map((id) => toObjectId(id));
-  const docs = await col(Collections.versions)
-    .find({ _id: { $in: oids } }, { projection: { version: 1, stage: 1, metrics: 1 } })
-    .toArray();
-  return new Map(docs.map((d) => [String(d._id), d]));
+  const [docs, dep] = await Promise.all([
+    col(Collections.versions)
+      .find({ _id: { $in: oids } }, { projection: { version: 1, metrics: 1 } })
+      .toArray(),
+    col(Collections.deployments).findOne({ _id: deploymentId }),
+  ]);
+  return new Map(docs.map((d) => [String(d._id), { ...d, role: roleIn(dep, d._id) }]));
 }
 
 export async function metrics(deploymentId, minutes) {
@@ -75,7 +79,7 @@ export async function metrics(deploymentId, minutes) {
   const rows = await col(Collections.inferenceLog)
     .aggregate(buildMetricsPipeline(deploymentId, since))
     .toArray();
-  const labels = await versionLabels(rows.map((r) => r._id.versionId));
+  const labels = await versionLabels(rows.map((r) => r._id.versionId), deploymentId);
   return {
     since,
     rows: rows.map((r) => {
@@ -84,7 +88,7 @@ export async function metrics(deploymentId, minutes) {
       return {
         versionId: r._id.versionId,
         version: v?.version ?? null,
-        stage: v?.stage ?? null,
+        role: v?.role ?? null,
         mode: r._id.mode,
         n: r.n,
         latencyMs: { p50, p95, p99 },
@@ -104,7 +108,7 @@ export async function timeline(deploymentId, minutes) {
   const rows = await col(Collections.inferenceLog)
     .aggregate(buildTimelinePipeline(deploymentId, since))
     .toArray();
-  const labels = await versionLabels(rows.map((r) => r._id.versionId));
+  const labels = await versionLabels(rows.map((r) => r._id.versionId), deploymentId);
   return {
     since,
     points: rows.map((r) => ({
@@ -134,7 +138,7 @@ export async function drift(deploymentId, { minutes, versionId } = {}) {
   for (const id of ids) {
     const v = await col(Collections.versions).findOne(
       { _id: toObjectId(id, "versionId") },
-      { projection: { version: 1, stage: 1, baseline: 1, metrics: 1 } },
+      { projection: { version: 1, baseline: 1, metrics: 1 } },
     );
     if (!v) throw notFound(`version ${id} not found`);
     const [facet] = await col(Collections.inferenceLog)
@@ -144,7 +148,7 @@ export async function drift(deploymentId, { minutes, versionId } = {}) {
     reports.push({
       versionId: id,
       version: v.version,
-      stage: v.stage,
+      role: roleIn(dep, id),
       mode,
       features: summarizeDrift(v.baseline, facet),
     });
@@ -196,7 +200,7 @@ export async function accuracy(deploymentId, minutes) {
   const rows = await col(Collections.inferenceLog)
     .aggregate(buildAccuracyPipeline(deploymentId, since))
     .toArray();
-  const labels = await versionLabels(rows.map((r) => r._id.versionId));
+  const labels = await versionLabels(rows.map((r) => r._id.versionId), deploymentId);
   return {
     since,
     rows: rows.map((r) => ({

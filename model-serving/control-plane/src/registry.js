@@ -1,37 +1,49 @@
 import { ObjectId } from "mongodb";
-import { Collections, getClient, getDB } from "./db.js";
+import { Collections, getDB } from "./db.js";
 import { tuning } from "./config.js";
 import { HttpError, badRequest, conflict, notFound } from "./errors.js";
 import {
   validateRoutes,
-  liveRoutes,
+  primaryRoute,
   routesForPromotion,
   routesForCanary,
   routesForShadow,
+  roleIn,
 } from "./routing.js";
 
 /**
- * The registry: models, versions, deployments, and every operation that moves
- * a version between stages or changes what a deployment routes to.
+ * The registry: models, versions, deployments, and every operation that
+ * changes what a deployment serves.
  *
- * Every mutating operation follows the same shape:
+ * The data model is what makes this simple:
  *
- *   1. one multi-document transaction
- *   2. an optimistic lock on deployments.revision (the caller says which
- *      revision it is changing; if that is no longer current, 409)
- *   3. one deployment_history record, written in the same transaction
+ *   model_versions  IMMUTABLE. Written once at registration, never updated.
+ *                   No "stage" field: whether a version is in production is
+ *                   not a property of the version, it is a property of a
+ *                   deployment.
+ *   deployments     ONE document per deployment holds everything that
+ *                   changes: the routes, the revision, the version to roll
+ *                   back to, and the recent history.
  *
- * The transaction makes the change atomic. It does not make the state valid:
- * the partial unique index and the $jsonSchema validator (scripts/setup-db.js)
- * do that, and they hold even for a script someone runs by hand during an
- * incident.
+ * So every change -- promote, canary, shadow, rollback -- is ONE
+ * findOneAndUpdate on ONE document. MongoDB makes single-document writes
+ * atomic, so there is no transaction, no "archive the old one, promote the
+ * new one" pair of writes that can half-happen, and no second document whose
+ * stage could disagree with the routes.
+ *
+ * The update is conditional on the revision the caller read (optimistic
+ * lock): if someone changed the deployment in between, nothing is written
+ * and the caller gets a 409 with the current state.
+ *
+ * Reading the target version happens OUTSIDE that update, and that is safe
+ * precisely because versions are immutable: nothing about version 42 can
+ * change between the read and the write.
  */
 
 const col = {
   models: () => getDB().collection(Collections.models),
   versions: () => getDB().collection(Collections.versions),
   deployments: () => getDB().collection(Collections.deployments),
-  history: () => getDB().collection(Collections.history),
 };
 
 export const deploymentIdFor = (modelId, env = "prod") => `${modelId}/${env}`;
@@ -44,71 +56,43 @@ export function toObjectId(id, what = "id") {
   throw badRequest(`${what} is not a valid ObjectId`);
 }
 
-/**
- * Runs fn inside a transaction and returns what fn returned.
- *
- * withTransaction retries the whole callback on transient errors, so fn must
- * be safe to run more than once: it only reads and writes through `session`,
- * and keeps no side effects outside the database.
- */
-async function inTransaction(fn) {
-  const session = getClient().startSession();
-  let result;
-  try {
-    await session.withTransaction(
-      async () => {
-        result = await fn(session);
-      },
-      {
-        readConcern: { level: "snapshot" },
-        writeConcern: { w: "majority" },
-        readPreference: "primary",
-      },
-    );
-    return result;
-  } finally {
-    await session.endSession();
-  }
-}
-
 /* ========================================================================== */
 /* Models                                                                     */
 /* ========================================================================== */
 
 /**
- * Creates the model AND its (empty) prod deployment together, so every later
- * operation can lock on an existing deployment.revision instead of special-
- * casing "first promotion" with an upsert.
+ * Creates the model and its (empty) prod deployment. Both writes are
+ * idempotent upserts, so a crash between them is fixed by running the same
+ * call again -- which is why this needs no transaction either.
  */
 export async function createModel({ _id, owner, task, description }, actor = "system") {
   if (!MODEL_ID.test(_id || "")) {
     throw badRequest("model id must be lowercase letters, digits and dashes (2-63 chars)");
   }
   const now = new Date();
-  return inTransaction(async (session) => {
-    try {
-      await col.models().insertOne(
-        { _id, owner: owner || null, task: task || "binary_classification",
-          description: description || "", lastVersion: 0, createdAt: now },
-        { session },
-      );
-    } catch (e) {
-      if (e.code === 11000) throw conflict(`model "${_id}" already exists`);
-      throw e;
-    }
-    const dep = {
-      _id: deploymentIdFor(_id),
-      modelId: _id,
-      env: "prod",
-      routes: [],
-      revision: 0,
-      createdAt: now,
-      updatedAt: now,
-      updatedBy: actor,
-    };
-    await col.deployments().insertOne(dep, { session });
-    return { model: { _id }, deployment: dep };
-  });
+  const depId = deploymentIdFor(_id);
+  await col.deployments().updateOne(
+    { _id: depId },
+    {
+      $setOnInsert: {
+        modelId: _id, env: "prod", routes: [], revision: 0, previous: null, history: [],
+        createdAt: now, updatedAt: now, updatedBy: actor,
+      },
+    },
+    { upsert: true },
+  );
+  const res = await col.models().updateOne(
+    { _id },
+    {
+      $setOnInsert: {
+        owner: owner || null, task: task || "binary_classification",
+        description: description || "", lastVersion: 0, createdAt: now,
+      },
+    },
+    { upsert: true },
+  );
+  if (res.upsertedCount === 0) throw conflict(`model "${_id}" already exists`);
+  return { model: { _id }, deployment: await getDeployment(depId) };
 }
 
 export async function listModels() {
@@ -128,7 +112,7 @@ export async function getModel(modelId) {
 const REQUIRED_VERSION_FIELDS = ["artifact", "inputSchema", "baseline"];
 
 /**
- * Registers an immutable version in stage "staging".
+ * Registers an immutable version.
  *
  * The version NUMBER comes from a counter on the model document ($inc is
  * atomic), not from "find the max and add one", which two concurrent training
@@ -160,7 +144,6 @@ export async function registerVersion(modelId, body) {
   const doc = {
     modelId,
     version: counter.lastVersion,
-    stage: "staging",
     framework: body.framework || null,
     artifact: { uri: a.uri, sha256: a.sha256, bytes: a.bytes ?? null, format: a.format || "onnx" },
     inputSchema: body.inputSchema,
@@ -184,17 +167,27 @@ export async function registerVersion(modelId, body) {
   }
 }
 
+/** Versions, newest first, each with the role it plays in the prod deployment. */
 export async function listVersions(modelId) {
-  return col
-    .versions()
-    .find({ modelId }, { projection: { baseline: 0 } })
-    .sort({ version: -1 })
-    .toArray();
+  const [versions, dep] = await Promise.all([
+    col.versions().find({ modelId }, { projection: { baseline: 0 } }).sort({ version: -1 }).toArray(),
+    col.deployments().findOne({ _id: deploymentIdFor(modelId) }),
+  ]);
+  return versions.map((v) => ({ ...v, role: roleIn(dep, v._id) }));
 }
 
 export async function getVersion(versionId) {
   const v = await col.versions().findOne({ _id: toObjectId(versionId, "versionId") });
   if (!v) throw notFound("version not found");
+  return v;
+}
+
+async function versionOf(modelId, versionId) {
+  const v = await col.versions().findOne(
+    { _id: toObjectId(versionId, "versionId"), modelId },
+    { projection: { _id: 1, version: 1 } },
+  );
+  if (!v) throw notFound("version not found for this model");
   return v;
 }
 
@@ -208,22 +201,19 @@ export async function getDeployment(deploymentId) {
   return d;
 }
 
+/** Newest first. The deployment keeps the last tuning.historyKept entries. */
 export async function listHistory(deploymentId, limit = 50) {
-  return col
-    .history()
-    .find({ deploymentId })
-    .sort({ revision: -1 })
-    .limit(Math.min(Number(limit) || 50, 200))
-    .toArray();
+  const d = await getDeployment(deploymentId);
+  return [...(d.history || [])].reverse().slice(0, Math.min(Number(limit) || 50, tuning.historyKept));
 }
 
 /**
  * The shared skeleton of every deployment change.
  *
- * `plan(dep, session)` reads whatever it needs through the session, applies
- * any stage changes, and returns { routes, action, versionId?, note? }.
- * This function owns the parts that must never differ between operations:
- * the revision check, route validation, the $inc, and the history record.
+ * `plan(dep)` decides the new routes from the current ones (and may read
+ * immutable versions). This function owns what must never differ between
+ * operations: route validation, the revision check, the $inc, and the
+ * history entry -- all in ONE conditional update on ONE document.
  */
 async function changeDeployment(deploymentId, expectedRevision, actor, plan) {
   if (!Number.isInteger(expectedRevision)) {
@@ -233,189 +223,144 @@ async function changeDeployment(deploymentId, expectedRevision, actor, plan) {
     );
   }
 
-  return inTransaction(async (session) => {
-    const dep = await col.deployments().findOne({ _id: deploymentId }, { session });
-    if (!dep) throw notFound(`deployment "${deploymentId}" not found`);
-    if (dep.revision !== expectedRevision) {
-      throw conflict(
-        `deployment is at revision ${dep.revision}, not ${expectedRevision}: ` +
-          "someone changed it since you looked",
-        { current: dep },
-      );
-    }
+  const dep = await getDeployment(deploymentId);
+  if (dep.revision !== expectedRevision) {
+    throw conflict(
+      `deployment is at revision ${dep.revision}, not ${expectedRevision}: someone changed it since you looked`,
+      { current: dep },
+    );
+  }
 
-    const { routes, action, versionId, note } = await plan(dep, session);
+  const { routes, action, version, note, previous } = await plan(dep);
+  const problems = validateRoutes(routes);
+  if (problems.length) throw badRequest("invalid routes", problems);
 
-    const problems = validateRoutes(routes);
-    if (problems.length) throw badRequest("invalid routes", problems);
+  const now = new Date();
+  const set = { routes, updatedAt: now, updatedBy: actor };
+  if (previous !== undefined) set.previous = previous;
 
-    const now = new Date();
-    const updated = await col.deployments().findOneAndUpdate(
+  let updated;
+  try {
+    updated = await col.deployments().findOneAndUpdate(
       { _id: deploymentId, revision: expectedRevision }, // optimistic lock
-      { $set: { routes, updatedAt: now, updatedBy: actor }, $inc: { revision: 1 } },
-      { session, returnDocument: "after" },
-    );
-    if (!updated) {
-      // Unreachable in practice (we read the same revision in this snapshot),
-      // but the filter is the real guarantee, so the check stays.
-      throw conflict("concurrent change to deployment", { deploymentId });
-    }
-
-    await col.history().insertOne(
       {
-        deploymentId,
-        revision: updated.revision,
-        action,
-        versionId: versionId ?? null,
-        routes,
-        previousRoutes: dep.routes,
-        actor,
-        note: note || "",
-        at: now,
+        $set: set,
+        $inc: { revision: 1 },
+        // The audit trail lives in the same document, so it is written by
+        // the same atomic update: a change without its history entry cannot
+        // exist. $slice keeps the array bounded (the 16 MB limit is not a
+        // place to discover an unbounded array).
+        $push: {
+          history: {
+            $each: [{
+              revision: expectedRevision + 1,
+              action,
+              versionId: version?._id ?? null,
+              version: version?.version ?? null,
+              routes,
+              actor,
+              note: note || "",
+              at: now,
+            }],
+            $slice: -tuning.historyKept,
+          },
+        },
       },
-      { session },
+      { returnDocument: "after" },
     );
+  } catch (e) {
+    if (e.code === 121) throw badRequest("deployment rejected by schema validation", e.errInfo?.details);
+    throw e;
+  }
 
-    return updated;
-  });
+  if (!updated) {
+    // Someone else's update matched first. Nothing of ours was written.
+    throw conflict("concurrent change to deployment: reload and retry", {
+      current: await col.deployments().findOne({ _id: deploymentId }),
+    });
+  }
+  return updated;
 }
 
-async function versionInTxn(session, modelId, versionId) {
-  const v = await col.versions().findOne(
-    { _id: toObjectId(versionId, "versionId"), modelId },
-    { session, projection: { baseline: 0 } },
-  );
-  if (!v) throw notFound("version not found for this model");
-  return v;
-}
+const asPrevious = (r) => (r ? { versionId: r.versionId, version: r.version } : null);
 
 /**
- * Full rollout of one version.
- *
- *   current production  -> archived
- *   target              -> production
- *   routes              -> [target 100% live] (+ an unrelated shadow, if any)
- *
- * The archive happens BEFORE the promotion inside the transaction. The partial
- * unique index ({ modelId: 1 } where stage = "production") is checked per
- * statement, and the reverse order would briefly hold two production versions
- * and fail with a duplicate key -- which is the index doing its job.
- *
- * `from` widens which stages may be promoted: "staging" for a normal release,
- * "archived" for a rollback. Same transaction, same lock, same history
- * record: there is no separate rollback path to rot from disuse.
+ * Full rollout of one version: it becomes the primary at 100%; the canary is
+ * dropped; the old primary is remembered as `previous`, which is what
+ * rollback restores.
  */
-export async function promote(deploymentId, { versionId, expectedRevision, actor = "system", note,
-  action = "promote", from = ["staging"] }) {
-  return changeDeployment(deploymentId, expectedRevision, actor, async (dep, session) => {
-    const target = await versionInTxn(session, dep.modelId, versionId);
-    if (!from.includes(target.stage)) {
-      throw conflict(`version v${target.version} is "${target.stage}"; ${action} accepts ${from.join(" or ")}`);
+export async function promote(deploymentId, { versionId, expectedRevision, actor = "system", note, action = "promote" }) {
+  return changeDeployment(deploymentId, expectedRevision, actor, async (dep) => {
+    const target = await versionOf(dep.modelId, versionId);
+    const current = primaryRoute(dep.routes);
+    if (current && String(current.versionId) === String(target._id)) {
+      throw conflict(`v${target.version} is already the primary`);
     }
-
-    const now = new Date();
-    await col.versions().updateOne(
-      { modelId: dep.modelId, stage: "production" },
-      { $set: { stage: "archived", archivedAt: now } },
-      { session },
-    );
-    const res = await col.versions().updateOne(
-      { _id: target._id, stage: target.stage },
-      { $set: { stage: "production", promotedAt: now }, $unset: { archivedAt: "" } },
-      { session },
-    );
-    if (res.modifiedCount !== 1) throw conflict("version stage changed concurrently");
-
     return {
-      routes: routesForPromotion(dep.routes, target._id),
+      routes: routesForPromotion(dep.routes, target),
+      previous: asPrevious(current),
       action,
-      versionId: target._id,
+      version: target,
       note: note || `v${target.version} to 100%`,
     };
   });
 }
 
 /**
- * Rollback = promote the most recently archived version.
- * Picked by archivedAt, i.e. "what was in production right before".
+ * Rollback = promote `previous`. Same update, same lock, same history entry:
+ * there is no separate rollback path to rot from disuse.
  */
 export async function rollback(deploymentId, { expectedRevision, actor = "system", note }) {
   const dep = await getDeployment(deploymentId);
-  const previous = await col
-    .versions()
-    .find({ modelId: dep.modelId, stage: "archived" }, { projection: { _id: 1, version: 1 } })
-    .sort({ archivedAt: -1 })
-    .limit(1)
-    .next();
-  if (!previous) throw conflict("nothing to roll back to: no archived version");
+  if (!dep.previous) throw conflict("nothing to roll back to: no previous primary");
   return promote(deploymentId, {
-    versionId: previous._id,
+    versionId: String(dep.previous.versionId),
     expectedRevision,
     actor,
     action: "rollback",
-    from: ["archived"],
-    note: note || `rollback to v${previous.version}`,
+    note: note || `rollback to v${dep.previous.version}`,
   });
 }
 
 /**
- * Canary: a second live route with a small weight. The canary stays in
- * stage "staging" -- only one version is ever "production" -- and finishing
- * the rollout is a promote().
+ * Canary: a second live route with a small weight. Finishing the rollout is
+ * a promote(); a canary never reaches 100%.
  */
 export async function setCanary(deploymentId, { versionId, weight, expectedRevision, actor = "system", note }) {
-  return changeDeployment(deploymentId, expectedRevision, actor, async (dep, session) => {
-    const prod = await col.versions().findOne(
-      { modelId: dep.modelId, stage: "production" },
-      { session, projection: { _id: 1, version: 1 } },
-    );
-    if (!prod) throw conflict("no production version yet: promote one before starting a canary");
-
+  return changeDeployment(deploymentId, expectedRevision, actor, async (dep) => {
     const w = Number(weight);
-    let canaryId = null;
-    let label = "canary removed";
-    if (w !== 0) {
-      const target = await versionInTxn(session, dep.modelId, versionId);
-      if (target.stage !== "staging") {
-        throw conflict(`only staging versions can be canaried; v${target.version} is "${target.stage}"`);
-      }
-      canaryId = target._id;
-      label = `v${target.version} canary at ${(w / 100).toFixed(2)}%`;
-    }
-
+    const target = w === 0 ? null : await versionOf(dep.modelId, versionId);
     let routes;
     try {
-      routes = routesForCanary(dep.routes, prod._id, canaryId, w);
+      routes = routesForCanary(dep.routes, target, w);
     } catch (e) {
       throw badRequest(e.message);
     }
-    return { routes, action: w === 0 ? "canary_stop" : "canary", versionId: canaryId, note: note || label };
+    return {
+      routes,
+      action: w === 0 ? "canary_stop" : "canary",
+      version: target,
+      note: note || (target ? `v${target.version} canary at ${(w / 100).toFixed(2)}%` : "canary removed"),
+    };
   });
 }
 
 /** Shadow: copy of every request, prediction logged, never returned. */
 export async function setShadow(deploymentId, { versionId, expectedRevision, actor = "system", note }) {
-  return changeDeployment(deploymentId, expectedRevision, actor, async (dep, session) => {
-    if (liveRoutes(dep.routes).length === 0) {
-      throw conflict("nothing to shadow: the deployment has no live route yet");
-    }
-    let shadowId = null;
-    let label = "shadow removed";
-    if (versionId != null) {
-      const target = await versionInTxn(session, dep.modelId, versionId);
-      if (!["staging", "archived"].includes(target.stage)) {
-        throw conflict(`v${target.version} is "${target.stage}" and cannot be a shadow`);
-      }
-      shadowId = target._id;
-      label = `v${target.version} shadowing`;
-    }
+  return changeDeployment(deploymentId, expectedRevision, actor, async (dep) => {
+    const target = versionId == null ? null : await versionOf(dep.modelId, versionId);
     let routes;
     try {
-      routes = routesForShadow(dep.routes, shadowId);
+      routes = routesForShadow(dep.routes, target);
     } catch (e) {
       throw badRequest(e.message);
     }
-    return { routes, action: shadowId ? "shadow" : "shadow_stop", versionId: shadowId, note: note || label };
+    return {
+      routes,
+      action: target ? "shadow" : "shadow_stop",
+      version: target,
+      note: note || (target ? `v${target.version} shadowing` : "shadow removed"),
+    };
   });
 }
 

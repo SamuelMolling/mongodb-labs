@@ -33,7 +33,7 @@ log = logging.getLogger("serving.store")
 class Route:
     version: LoadedVersion
     weight: int
-    mode: str  # live | shadow
+    mode: str  # primary | canary | shadow
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ class DeploymentState:
 
     @property
     def live(self):
-        return [r for r in self.routes if r.mode == "live"]
+        return [r for r in self.routes if r.mode in ("primary", "canary")]
 
     @property
     def shadow(self):

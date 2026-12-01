@@ -24,7 +24,7 @@ try {
   await connectDB();
   const v = await registerVersion(manifest.modelId, manifest);
   console.log(
-    `\x1b[32m✓ registered ${v.modelId} v${v.version}\x1b[0m  id=${v._id}  stage=${v.stage}  ` +
+    `\x1b[32m✓ registered ${v.modelId} v${v.version}\x1b[0m  id=${v._id}  ` +
       `auc=${v.metrics?.auc?.toFixed?.(3) ?? "?"}  sha256=${v.artifact.sha256.slice(0, 12)}…`,
   );
 } catch (e) {
