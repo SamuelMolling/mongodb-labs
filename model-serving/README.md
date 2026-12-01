@@ -45,6 +45,10 @@ lab puts all four on one cluster.
 
 ## 🏗️ Architecture
 
+![Architecture: MongoDB Atlas holds the registry, the deployment state, the evidence; serving nodes follow deployments through a change stream and fetch artifacts from object storage](docs/architecture.png)
+
+(Source: [`docs/architecture.html`](docs/architecture.html), rendered with any browser.)
+
 ```
                     ┌─────────────────────────────────────────────┐
    make train ───►  │ TRAINER (Python)                            │
