@@ -67,8 +67,8 @@ class Routing(unittest.TestCase):
         self.assertEqual(outs, {str(VECTORS["user-1"])})
 
     def test_weights_and_stickiness(self):
-        routes = [{"versionId": "A", "weight": 9000, "mode": "live"},
-                  {"versionId": "B", "weight": 1000, "mode": "live"},
+        routes = [{"versionId": "A", "weight": 9000, "mode": "primary"},
+                  {"versionId": "B", "weight": 1000, "mode": "canary"},
                   {"versionId": "S", "weight": 0, "mode": "shadow"}]
         picks = [pick_route("d", routes, f"u{i}")["versionId"] for i in range(20000)]
         share = picks.count("B") / len(picks)
@@ -191,15 +191,15 @@ class Store(unittest.TestCase):
                 "routes": [{"versionId": v, "weight": w, "mode": m} for v, w, m in routes]}
 
     def test_revision_rule(self):
-        self.assertEqual(self.store.apply(self.dep(1, (self.A, 10000, "live"))), "applied")
-        self.assertEqual(self.store.apply(self.dep(1, (self.A, 10000, "live"))), "ignored")  # duplicate
+        self.assertEqual(self.store.apply(self.dep(1, (self.A, 10000, "primary"))), "applied")
+        self.assertEqual(self.store.apply(self.dep(1, (self.A, 10000, "primary"))), "ignored")  # duplicate
         self.assertEqual(self.store.apply(self.dep(0)), "ignored")                          # out of order
         self.assertEqual(self.store.get("m/prod").revision, 1)
 
     def test_failed_load_keeps_serving_old_revision(self):
-        self.store.apply(self.dep(1, (self.A, 10000, "live")))
+        self.store.apply(self.dep(1, (self.A, 10000, "primary")))
         self.fail.add(self.B)
-        r = self.store.apply(self.dep(2, (self.A, 9000, "live"), (self.B, 1000, "live")))
+        r = self.store.apply(self.dep(2, (self.A, 9000, "primary"), (self.B, 1000, "canary")))
         self.assertEqual(r, "failed")
         self.assertEqual(self.store.get("m/prod").revision, 1, "must keep serving what it had")
         st = self.store.status()[0]
@@ -207,13 +207,13 @@ class Store(unittest.TestCase):
         self.assertEqual(st["pendingRevision"], 2)
         # The periodic resync retries: same revision, now loadable.
         self.fail.clear()
-        self.assertEqual(self.store.apply(self.dep(2, (self.A, 9000, "live"), (self.B, 1000, "live"))), "applied")
+        self.assertEqual(self.store.apply(self.dep(2, (self.A, 9000, "primary"), (self.B, 1000, "canary"))), "applied")
 
     def test_versions_are_reused_and_evicted(self):
-        self.store.apply(self.dep(1, (self.A, 10000, "live")))
-        self.store.apply(self.dep(2, (self.A, 9000, "live"), (self.B, 1000, "live")))
+        self.store.apply(self.dep(1, (self.A, 10000, "primary")))
+        self.store.apply(self.dep(2, (self.A, 9000, "primary"), (self.B, 1000, "canary")))
         self.assertEqual(self.loads, [self.A, self.B], "A must not be loaded twice")
-        self.store.apply(self.dep(3, (self.B, 10000, "live")))
+        self.store.apply(self.dep(3, (self.B, 10000, "primary")))
         self.assertNotIn(self.A, self.store._versions, "A is unused and should be released")
 
 
@@ -231,7 +231,7 @@ class RequestPath(unittest.TestCase):
         db = FakeDB(model_versions=FakeVersions([version_doc(A, 1, data), version_doc(S, 3, data)]))
         store = ModelStore(db, Path(tempfile.mkdtemp()), loader=lambda d: LoadedVersion.from_bytes(d, data))
         store.apply({"_id": "m/prod", "revision": 4, "routes": [
-            {"versionId": A, "weight": 10000, "mode": "live"},
+            {"versionId": A, "weight": 10000, "mode": "primary"},
             {"versionId": S, "weight": 0, "mode": "shadow"}]})
 
         logged = []

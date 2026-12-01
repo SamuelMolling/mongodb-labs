@@ -14,10 +14,6 @@ router.get("/", h(async (_req, res) => {
   const models = await listModels();
   const deps = await getDB().collection(Collections.deployments)
     .find({ modelId: { $in: models.map((m) => m._id) } }).toArray();
-  const versionIds = deps.flatMap((d) => d.routes.map((r) => r.versionId));
-  const versions = await getDB().collection(Collections.versions)
-    .find({ _id: { $in: versionIds } }, { projection: { version: 1, stage: 1 } }).toArray();
-  const vmap = new Map(versions.map((v) => [String(v._id), v]));
 
   res.json(models.map((m) => {
     const d = deps.find((x) => x._id === deploymentIdFor(m._id));
@@ -27,10 +23,8 @@ router.get("/", h(async (_req, res) => {
         _id: d._id,
         revision: d.revision,
         updatedAt: d.updatedAt,
-        routes: d.routes.map((r) => {
-          const v = vmap.get(String(r.versionId));
-          return { ...r, version: v?.version ?? null, stage: v?.stage ?? null };
-        }),
+        routes: d.routes,
+        previous: d.previous,
       },
     };
   }));

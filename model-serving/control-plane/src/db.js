@@ -65,19 +65,18 @@ export async function closeDB() {
  * Collection names, in one place. The Python side keeps the same list in
  * python/common/db.py -- change both together.
  *
- * Three collections hold the control-plane STATE and change inside
- * transactions: model_versions, deployments, deployment_history.
+ * STATE lives in two places: model_versions (immutable, written once) and
+ * deployments (one document per deployment: routes, revision, previous,
+ * history). Every deployment change is one atomic update on one document.
  *
  * inference_log is a time series collection and holds EVIDENCE. Time series
- * collections cannot be written inside a transaction and cannot be watched
- * with a change stream, which is why nothing in the promotion path touches it
- * and why alerting is a scheduled job (monitor.js), not a stream.
+ * collections cannot be watched with a change stream, which is why alerting
+ * is a scheduled job (monitor.js), not a stream.
  */
 export const Collections = {
   models: "models",
   versions: "model_versions",
   deployments: "deployments",
-  history: "deployment_history",
   nodes: "serving_nodes",
   inferenceLog: "inference_log",
   outcomes: "outcomes",

@@ -16,7 +16,7 @@ export function ago(date) {
 export function roleOf(routes, versionId) {
   const r = (routes || []).find((x) => String(x.versionId) === String(versionId));
   if (!r) return null;
-  if (r.mode === "shadow") return "shadow";
-  return r.stage === "production" ? "production" : "canary";
+  // The routes ARE the deployment state: primary means "in production".
+  return r.mode === "primary" ? "production" : r.mode;
 }
 export const roleColor = (role) => `var(--role-${role || "other"})`;

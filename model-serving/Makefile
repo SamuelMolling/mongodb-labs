@@ -52,7 +52,7 @@ help:
 	@sed -n 's/^##//p' $(MAKEFILE_LIST) | column -t -s ':' | sed -e 's/^/ /'
 	@printf '%b\n' ''
 	@printf '%b\n' '$(CYAN)Common flows:$(NC)'
-	@printf '%b\n' '  $(GREEN)make setup$(NC)              install + db + train v1 (logreg, promoted) and v2 (gbt, staging)'
+	@printf '%b\n' '  $(GREEN)make setup$(NC)              install + db + train v1 (logreg, primary) and v2 (gbt, registered)'
 	@printf '%b\n' '  $(GREEN)make dev$(NC)                control plane + UI + two serving nodes (Ctrl+C stops all)'
 	@printf '%b\n' '  $(GREEN)make load$(NC)               traffic in another terminal; DRIFT=0.6 for a new cohort'
 	@printf '%b\n' '  $(GREEN)make smoke$(NC)              offline tests, Node + Python — no cluster'
@@ -86,7 +86,7 @@ setup: install check-env db bootstrap
 	@printf '%b\n' "$(GREEN)✓ Setup complete$(NC)"
 	@printf '%b\n' "$(CYAN)Next:$(NC) make dev   (then, in another terminal: make load)"
 
-## db: Collections, validators, partial unique index, time series, demo model
+## db: Collections, validators, time series, demo model (+ migrates old deployments)
 db: check-env
 	@printf '%b\n' "$(CYAN)→ creating collections, validators and indexes$(NC)"
 	@cd $(CP_DIR) && npm run --silent setup-db
@@ -130,7 +130,7 @@ shadow: check-env
 	@test -n "$(V)" || (echo "$(RED)✗ usage: make shadow V=<version|off>$(NC)"; exit 1)
 	@cd $(CP_DIR) && node scripts/deploy.js shadow $(MODEL) $(V)
 
-## rollback: Promote the most recently archived version
+## rollback: Promote previous (the primary before the last promotion)
 rollback: check-env
 	@cd $(CP_DIR) && node scripts/deploy.js rollback $(MODEL)
 

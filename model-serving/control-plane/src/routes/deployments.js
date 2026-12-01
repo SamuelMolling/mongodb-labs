@@ -1,7 +1,6 @@
 import { Router } from "express";
 import { h, actorOf, requireRevision, requireVersionId, depId } from "./util.js";
 import { badRequest } from "../errors.js";
-import { getDB, Collections } from "../db.js";
 import {
   getDeployment, listHistory, promote, rollback, setCanary, setShadow,
 } from "../registry.js";
@@ -9,18 +8,14 @@ import { metrics, timeline, drift, accuracy, fleet, listAlerts } from "../observ
 
 const router = Router({ mergeParams: true });
 
+/**
+ * Routes already carry the version number (it is immutable, so copying it
+ * into the route is safe). The history array is served by /history, not
+ * repeated on every poll.
+ */
 async function labelled(dep) {
-  const ids = dep.routes.map((r) => r.versionId);
-  const versions = await getDB().collection(Collections.versions)
-    .find({ _id: { $in: ids } }, { projection: { version: 1, stage: 1, metrics: 1 } }).toArray();
-  const vmap = new Map(versions.map((v) => [String(v._id), v]));
-  return {
-    ...dep,
-    routes: dep.routes.map((r) => {
-      const v = vmap.get(String(r.versionId));
-      return { ...r, version: v?.version ?? null, stage: v?.stage ?? null };
-    }),
-  };
+  const { history, ...rest } = dep;
+  return rest;
 }
 
 router.get("/", h(async (req, res) => {

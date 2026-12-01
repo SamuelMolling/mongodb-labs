@@ -14,10 +14,16 @@ export const tuning = {
   // in the code that decides which model a customer gets.
   totalWeight: 10_000,
 
-  // A canary at 100% is a promotion with a different name and no stage
-  // change, which leaves the registry lying about what is in production. The
-  // ceiling forces the last step to go through promote().
+  // A canary at 100% is a promotion with a different name: the primary would
+  // still be the old version, serving nothing. The ceiling forces the last
+  // step to go through promote(), so "primary" always means "in production".
   maxCanaryWeight: 9_900,
+
+  // History entries kept inside the deployment document ($push + $slice).
+  // Bounded on purpose: an array that only grows is a slow walk to the 16 MB
+  // document limit. Long-term audit belongs in a collection fed by a change
+  // stream on deployments, if you need it.
+  historyKept: 100,
 
   /* -- Fleet -------------------------------------------------------------- */
 

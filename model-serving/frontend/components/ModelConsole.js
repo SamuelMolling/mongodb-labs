@@ -87,7 +87,7 @@ export function ModelConsole({ modelId }) {
   }
 
   const versions = data.model?.versions || [];
-  const canaryRoute = routes.find((r) => r.mode === "live" && r.stage !== "production");
+  const canaryRoute = routes.find((r) => r.mode === "canary");
   const requests = (data.metrics?.rows || []).filter((r) => r.mode === "live").reduce((s, r) => s + r.n, 0);
   const fleet = data.fleet;
   const alerts = data.alerts || [];
@@ -116,8 +116,10 @@ export function ModelConsole({ modelId }) {
             <h2 id="serving-title">Serving now</h2>
             <LivePill on={requests > 0 && fleet?.liveNodes > 0} />
             <span className="rev">Revision <b>{dep.revision}</b>, changed {ago(dep.updatedAt)} by {dep.updatedBy}</span>
-            <button className="sm danger" disabled={busy} onClick={ops.rollback}
-              title="Put the most recently archived version back in production">Roll back</button>
+            <button className="sm danger" disabled={busy || !dep.previous} onClick={ops.rollback}
+              title={dep.previous ? `Put v${dep.previous.version} back in production` : "Nothing to roll back to yet"}>
+              {dep.previous ? `Roll back to v${dep.previous.version}` : "Roll back"}
+            </button>
           </div>
           <RoutesBar routes={routes} flowing={requests > 0 && fleet?.liveNodes > 0} />
           {canaryRoute && (
@@ -142,7 +144,7 @@ export function ModelConsole({ modelId }) {
       <section className="block">
         <div className="block-head">
           <h2>Versions</h2>
-          <p className="note">Registered by <code>make train</code>. Only the stage ever changes.</p>
+          <p className="note">Registered by <code>make train</code>. Immutable: the role comes from the deployment.</p>
         </div>
         <div className="panel">
           <Versions versions={versions} routes={routes} busy={busy} ops={ops} />
@@ -218,7 +220,7 @@ export function ModelConsole({ modelId }) {
         <section className="block">
           <div className="block-head">
             <h2>History</h2>
-            <p className="note">One record per revision in <code>deployment_history</code></p>
+            <p className="note">One entry per revision, kept inside the deployment document</p>
           </div>
           <div className="panel">
             <History items={data.history || []} />
@@ -307,23 +309,25 @@ function Fleet({ fleet }) {
 
 function Versions({ versions, routes, busy, ops }) {
   const [canaryPct, setCanaryPct] = useState(10);
-  const hasProd = versions.some((v) => v.stage === "production");
+  const hasProd = versions.some((v) => v.role === "production");
+  const stageClass = { production: "production", previous: "archived" };
   return (
     <div className="scroll-x">
       <table className="t">
         <thead>
-          <tr><th>Version</th><th>Stage</th><th>Framework</th><th className="num">AUC</th><th className="num">Log loss</th>
+          <tr><th>Version</th><th>Role</th><th>Framework</th><th className="num">AUC</th><th className="num">Log loss</th>
             <th className="num">Flag rate</th><th>Artifact</th><th>Registered</th><th><span className="sr">Actions</span></th></tr>
         </thead>
         <tbody>
           {versions.map((v) => {
             const route = routes.find((r) => String(r.versionId) === String(v._id));
-            const isCanary = route && route.mode === "live" && v.stage !== "production";
-            const isShadow = route?.mode === "shadow";
+            const isCanary = v.role === "canary";
+            const isShadow = v.role === "shadow";
+            const isPrimary = v.role === "production";
             return (
               <tr key={v._id}>
                 <td><VersionTag routes={routes} versionId={v._id} version={v.version} mode={route?.mode} /></td>
-                <td><span className={`stage stage-${v.stage}`}>{v.stage}</span></td>
+                <td><span className={`stage stage-${stageClass[v.role] || "staging"}`}>{v.role || "ready"}</span></td>
                 <td title={v.description}>{v.framework?.replace("sklearn/", "")}</td>
                 <td className="num">{num(v.metrics?.auc)}</td>
                 <td className="num">{num(v.metrics?.logloss)}</td>
@@ -332,14 +336,14 @@ function Versions({ versions, routes, busy, ops }) {
                 <td className="muted">{ago(v.registeredAt)}</td>
                 <td>
                   <div className="btn-row" style={{ justifyContent: "flex-end" }}>
-                    {v.stage === "staging" && !isCanary && hasProd && (
+                    {!isPrimary && !isCanary && hasProd && (
                       <button className="sm ghost" disabled={busy} onClick={() => ops.canary(v, canaryPct * 100)}>Canary {canaryPct}%</button>
                     )}
-                    {(v.stage === "staging" || v.stage === "archived") && !route && hasProd && (
+                    {!route && hasProd && (
                       <button className="sm ghost" disabled={busy} onClick={() => ops.shadow(v)}>Shadow</button>
                     )}
                     {isShadow && <button className="sm ghost" disabled={busy} onClick={() => ops.shadow(null)}>Stop shadow</button>}
-                    {v.stage === "staging" && (
+                    {!isPrimary && (
                       <button className="sm" disabled={busy} onClick={() => ops.promote(v)}>Promote</button>
                     )}
                   </div>
@@ -354,7 +358,7 @@ function Versions({ versions, routes, busy, ops }) {
         <select className="sm" value={canaryPct} onChange={(e) => setCanaryPct(Number(e.target.value))} aria-label="Canary size">
           {[1, 5, 10, 25, 50].map((p) => <option key={p} value={p}>{p}%</option>)}
         </select>
-        . A canary never reaches 100%: finishing a rollout is a promotion, so the registry always says what is in production.
+        . A canary never reaches 100%: finishing a rollout is a promotion, so the primary is always what is in production.
       </p>
     </div>
   );
@@ -484,7 +488,7 @@ function History({ items }) {
   return (
     <ul className="timeline">
       {items.map((h) => (
-        <li key={h._id}>
+        <li key={h.revision}>
           <span className="rev">r{h.revision}</span>
           <div>
             <span className="what">{h.action.replace("_", " ")}</span> <span style={{ color: "var(--ink-2)" }}>{h.note}</span>
