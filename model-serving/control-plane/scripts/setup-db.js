@@ -1,9 +1,8 @@
 /**
  * Creates collections, validators and indexes. Idempotent: safe to re-run.
  *
- *   model_versions       $jsonSchema validator + partial unique index
- *   deployments          $jsonSchema + $expr validator (weights sum to 10,000)
- *   deployment_history   unique (deploymentId, revision)
+ *   model_versions       $jsonSchema validator, unique (modelId, version)
+ *   deployments          $jsonSchema + $expr validator (one primary, weights sum to 10,000)
  *   serving_nodes        TTL on lastSeen
  *   inference_log        TIME SERIES collection, with expireAfterSeconds
  *   outcomes, alerts     regular
@@ -15,6 +14,7 @@ import "../src/env.js";
 import { connectDB, closeDB, getDB, Collections } from "../src/db.js";
 import { createModel } from "../src/registry.js";
 import { applySchema } from "./apply-schema.js";
+import { migrateFromStages } from "./migrate.js";
 
 const C = "\x1b[36m", G = "\x1b[32m", N = "\x1b[0m";
 
@@ -24,6 +24,8 @@ async function main() {
 
   console.log(`${C}→ collections, validators, indexes${N}`);
   await applySchema(db);
+
+  await migrateFromStages(db);
 
   console.log(`${C}→ demo model${N}`);
   const existing = await db.collection(Collections.models).findOne({ _id: "churn-classifier" });

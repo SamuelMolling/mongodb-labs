@@ -32,7 +32,6 @@ export async function applySchema(db, log = console.log) {
   await ensureCollection(db, Collections.models, undefined, log);
   await ensureCollection(db, Collections.versions, { validator: versionValidator, ...strict }, log);
   await ensureCollection(db, Collections.deployments, { validator: deploymentValidator, ...strict }, log);
-  await ensureCollection(db, Collections.history, undefined, log);
   await ensureCollection(db, Collections.nodes, undefined, log);
   await ensureCollection(db, Collections.outcomes, undefined, log);
   await ensureCollection(db, Collections.alerts, undefined, log);

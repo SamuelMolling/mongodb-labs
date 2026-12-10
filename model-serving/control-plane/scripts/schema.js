@@ -5,25 +5,23 @@ import { tuning } from "../src/config.js";
  * smoke test checks their shape offline; e2e.js proves they hold on a real
  * cluster.
  *
- * Validators are the second of three layered defenses. The transaction makes
- * a promotion atomic, but it does not make the resulting STATE valid; a
- * validator holds for every writer, including the script someone runs by
- * hand at 3 a.m. during an incident.
+ * The conditional update makes a deployment change atomic; the validators
+ * make the resulting STATE valid. A validator holds for every writer,
+ * including the script someone runs by hand at 3 a.m. during an incident.
  */
 
 export const versionValidator = {
   $jsonSchema: {
     bsonType: "object",
-    required: ["modelId", "version", "stage", "artifact", "inputSchema", "baseline", "registeredAt"],
+    required: ["modelId", "version", "artifact", "inputSchema", "baseline", "registeredAt"],
     properties: {
       modelId: { bsonType: "string" },
       version: { bsonType: ["int", "long"], minimum: 1 },
-      stage: { enum: ["none", "staging", "production", "archived"] },
       artifact: {
         bsonType: "object",
         required: ["uri", "sha256"],
         properties: {
-          uri: { bsonType: "string", pattern: "^(gridfs|file|s3|gs)://" },
+          uri: { bsonType: "string", pattern: "^(gridfs|file|s3|gs|https)://" },
           // A version without a digest cannot be served safely: there is no
           // way to prove the bytes a node loaded are the bytes evaluated.
           sha256: { bsonType: "string", pattern: "^[a-f0-9]{64}$" },
@@ -43,17 +41,30 @@ export const versionValidator = {
   },
 };
 
+const routesOf = (mode) => ({
+  $filter: { input: "$routes", cond: { $eq: ["$$this.mode", mode] } },
+});
+const sumWeights = (input) => ({
+  $reduce: { input, initialValue: 0, in: { $add: ["$$value", "$$this.weight"] } },
+});
+
 /**
  * Deployments: the $jsonSchema covers each route; the $expr covers the
- * invariant across routes that $jsonSchema cannot express -- the weights of
- * live routes sum to exactly 10,000 (or there are none yet).
+ * invariants ACROSS routes that $jsonSchema cannot express:
+ *
+ *   - at most one primary, one canary, one shadow
+ *   - primary + canary weights sum to exactly 10,000 (or there is no primary)
+ *
+ * "One version in production per model" used to need a partial unique index
+ * across version documents. With the routes as the only source of truth it
+ * is a property of a single document, checked on every write.
  */
 export const deploymentValidator = {
   $and: [
     {
       $jsonSchema: {
         bsonType: "object",
-        required: ["modelId", "routes", "revision"],
+        required: ["modelId", "routes", "revision", "history"],
         properties: {
           revision: { bsonType: ["int", "long"], minimum: 0 },
           routes: {
@@ -65,24 +76,32 @@ export const deploymentValidator = {
               properties: {
                 versionId: { bsonType: "objectId" },
                 weight: { bsonType: ["int", "long"], minimum: 0, maximum: tuning.totalWeight },
-                mode: { enum: ["live", "shadow"] },
+                mode: { enum: ["primary", "canary", "shadow"] },
               },
             },
           },
+          history: { bsonType: "array", maxItems: tuning.historyKept },
         },
       },
     },
     {
       $expr: {
-        $in: [
+        $and: [
+          { $lte: [{ $size: routesOf("primary") }, 1] },
+          { $lte: [{ $size: routesOf("canary") }, 1] },
+          { $lte: [{ $size: routesOf("shadow") }, 1] },
           {
-            $reduce: {
-              input: { $filter: { input: "$routes", cond: { $eq: ["$$this.mode", "live"] } } },
-              initialValue: 0,
-              in: { $add: ["$$value", "$$this.weight"] },
-            },
+            $cond: [
+              { $eq: [{ $size: routesOf("primary") }, 0] },
+              { $eq: [{ $size: "$routes" }, 0] },
+              {
+                $eq: [
+                  { $add: [sumWeights(routesOf("primary")), sumWeights(routesOf("canary"))] },
+                  tuning.totalWeight,
+                ],
+              },
+            ],
           },
-          [0, tuning.totalWeight],
         ],
       },
     },
@@ -92,22 +111,6 @@ export const deploymentValidator = {
 export const regularIndexes = {
   model_versions: [
     { key: { modelId: 1, version: 1 }, options: { unique: true, name: "model_version_unique" } },
-    {
-      // "At most one production version per model" as a property of the
-      // database, not of the code. Any writer that tries to create a second
-      // one -- including a hand-run script -- gets a duplicate key error.
-      key: { modelId: 1 },
-      options: {
-        unique: true,
-        name: "one_production_per_model",
-        partialFilterExpression: { stage: "production" },
-      },
-    },
-    { key: { modelId: 1, stage: 1, archivedAt: -1 }, options: { name: "rollback_lookup" } },
-  ],
-  deployment_history: [
-    // One record per revision: the audit trail cannot fork.
-    { key: { deploymentId: 1, revision: -1 }, options: { unique: true, name: "history_by_revision" } },
   ],
   serving_nodes: [
     { key: { lastSeen: 1 }, options: { expireAfterSeconds: tuning.nodeTtlSec, name: "dead_nodes_ttl" } },

@@ -110,7 +110,10 @@ class Node:
     def _log(self, deployment_id, route, pid, routing_key, features, score, label, latency_ms, imputed, revision):
         self.logger.record({
             "ts": datetime.now(timezone.utc),
-            "meta": {"deploymentId": deployment_id, "versionId": route.version.version_id, "mode": route.mode},
+            # Evidence records the TRAFFIC mode: live (primary or canary
+            # answered the caller) or shadow (scored a copy, answered no one).
+            "meta": {"deploymentId": deployment_id, "versionId": route.version.version_id,
+                     "mode": "shadow" if route.mode == "shadow" else "live"},
             "predictionId": pid,
             "routingKey": routing_key,
             "revision": revision,

@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  body { margin: 0; background: #ffffff; }
+  svg { display: block; font-family: "Helvetica Neue", Arial, sans-serif; }
+  .box { fill: #ffffff; stroke: #c9d3db; stroke-width: 1.5; }
+  .atlas { fill: #f1f8f4; stroke: #00684a; stroke-width: 2; }
+  .coll { fill: #ffffff; stroke: #9cc7b3; stroke-width: 1.2; }
+  .coll-hot { fill: #e3f2ea; stroke: #00684a; stroke-width: 1.6; }
+  .ext { fill: #f6f7f9; stroke: #b7c2cc; stroke-width: 1.5; stroke-dasharray: 0; }
+  .node { fill: #ffffff; stroke: #2a78d6; stroke-width: 1.6; }
+  .title { font-size: 17px; font-weight: 700; fill: #16222c; }
+  .h { font-size: 14px; font-weight: 700; fill: #16222c; }
+  .t { font-size: 12.5px; fill: #4a5966; }
+  .mono { font-family: Menlo, "Courier New", monospace; font-size: 12px; fill: #16222c; }
+  .monos { font-family: Menlo, "Courier New", monospace; font-size: 11px; fill: #4a5966; }
+  .lab { font-size: 12px; fill: #16222c; font-weight: 600; }
+  .labs { font-size: 11.5px; fill: #4a5966; }
+  .num { font-size: 12px; font-weight: 700; fill: #ffffff; }
+  .a { stroke: #4a5966; stroke-width: 1.6; fill: none; marker-end: url(#arr); }
+  .a-push { stroke: #00684a; stroke-width: 2.4; fill: none; marker-end: url(#arrg); }
+  .a-req { stroke: #2a78d6; stroke-width: 2.2; fill: none; marker-end: url(#arrb); }
+  .a-dash { stroke: #74838f; stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; marker-end: url(#arr); }
+</style></head>
+<body>
+<svg id="d" width="1600" height="850" viewBox="0 0 1600 850" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4a5966"/></marker>
+    <marker id="arrg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#00684a"/></marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2a78d6"/></marker>
+  </defs>
+
+  <text x="40" y="44" class="title">ML model deployment and serving platform on MongoDB Atlas</text>
+  <text x="40" y="66" class="t">One cluster holds the registry, the deployment state, the propagation channel and the evidence. Weights live in object storage.</text>
+
+  <!-- ============ Left column: training + operator ============ -->
+  <rect x="40" y="110" width="260" height="120" rx="12" class="box"/>
+  <text x="60" y="140" class="h">Training job</text>
+  <text x="60" y="162" class="t">sklearn → ONNX</text>
+  <text x="60" y="182" class="t">computes SHA-256 and the</text>
+  <text x="60" y="200" class="t">training baseline per feature</text>
+
+  <rect x="40" y="300" width="260" height="130" rx="12" class="box"/>
+  <text x="60" y="330" class="h">Control plane API</text>
+  <text x="60" y="352" class="t">register · promote · canary</text>
+  <text x="60" y="371" class="t">shadow · rollback</text>
+  <text x="60" y="392" class="t">metrics · drift · fleet</text>
+  <text x="60" y="412" class="t">UI and CLI call it</text>
+
+  <rect x="40" y="500" width="260" height="96" rx="12" class="box"/>
+  <text x="60" y="530" class="h">Monitor (scheduled)</text>
+  <text x="60" y="552" class="t">runs the drift and contract</text>
+  <text x="60" y="571" class="t">aggregations every 60 s</text>
+
+  <rect x="40" y="660" width="260" height="84" rx="12" class="box"/>
+  <text x="60" y="690" class="h">Labels (arrive late)</text>
+  <text x="60" y="712" class="t">ground truth per predictionId</text>
+
+  <!-- ============ Atlas cluster ============ -->
+  <rect x="380" y="100" width="560" height="686" rx="16" class="atlas"/>
+  <text x="404" y="132" class="h" fill="#00684a">MongoDB Atlas (replica set)</text>
+
+  <rect x="404" y="150" width="512" height="86" rx="10" class="coll"/>
+  <text x="424" y="176" class="mono">model_versions</text>
+  <text x="424" y="198" class="t">immutable: artifact { uri, sha256 }, inputSchema,</text>
+  <text x="424" y="217" class="t">metrics, training baseline</text>
+
+  <rect x="404" y="252" width="512" height="168" rx="10" class="coll-hot"/>
+  <text x="424" y="278" class="mono">deployments</text>
+  <text x="560" y="278" class="labs">the only mutable state, one document per deployment</text>
+  <text x="424" y="304" class="monos">routes: [ primary 90% · canary 10% · shadow ]</text>
+  <text x="424" y="324" class="monos">revision · previous · history[-100:]</text>
+  <text x="424" y="354" class="t">Every change is ONE conditional update:</text>
+  <text x="424" y="376" class="monos">findOneAndUpdate({ _id, revision }, { $set, $inc, $push })</text>
+  <text x="424" y="400" class="t">$expr validator: one primary, weights sum to 100%</text>
+
+  <rect x="404" y="436" width="512" height="92" rx="10" class="coll"/>
+  <text x="424" y="462" class="mono">inference_log</text>
+  <text x="556" y="462" class="labs">time series · metaField { deploymentId, versionId, mode }</text>
+  <text x="424" y="486" class="t">every prediction: features, score, latency</text>
+  <text x="424" y="506" class="t">$percentile · $bucket → PSI · $lookup outcomes</text>
+
+  <rect x="404" y="544" width="248" height="74" rx="10" class="coll"/>
+  <text x="424" y="570" class="mono">alerts</text>
+  <text x="424" y="592" class="t">input contract · drift · output</text>
+
+  <rect x="668" y="544" width="248" height="74" rx="10" class="coll"/>
+  <text x="688" y="570" class="mono">serving_nodes</text>
+  <text x="688" y="592" class="t">heartbeats · TTL on lastSeen</text>
+
+  <rect x="404" y="634" width="248" height="74" rx="10" class="coll"/>
+  <text x="424" y="660" class="mono">outcomes</text>
+  <text x="424" y="682" class="t">labels by predictionId</text>
+
+  <rect x="668" y="634" width="248" height="74" rx="10" class="coll"/>
+  <text x="688" y="660" class="mono">models</text>
+  <text x="688" y="682" class="t">identity · version counter</text>
+
+  <text x="404" y="744" class="labs">Lab only: weights can also go to GridFS (artifacts.files / artifacts.chunks)</text>
+  <text x="404" y="764" class="labs">so it runs with nothing but a cluster.</text>
+
+  <!-- ============ Right column: storage, nodes, clients ============ -->
+  <rect x="1060" y="100" width="500" height="110" rx="12" class="ext"/>
+  <text x="1080" y="130" class="h">Object storage (S3 · GCS · Azure Blob)</text>
+  <text x="1080" y="153" class="t">model artifacts, write-once, content-addressed</text>
+  <text x="1080" y="173" class="t">the registry stores the URI and the SHA-256,</text>
+  <text x="1080" y="192" class="t">never the bytes</text>
+
+  <rect x="1060" y="270" width="500" height="300" rx="16" class="box"/>
+  <text x="1080" y="298" class="h">Serving fleet (stateless, N nodes)</text>
+  <text x="1080" y="318" class="t">CPU here; GPU nodes follow the same protocol</text>
+
+  <rect x="1080" y="338" width="460" height="214" rx="10" class="node"/>
+  <text x="1100" y="364" class="h">Serving node</text>
+  <text x="1100" y="388" class="t">1. open change stream, THEN read current state</text>
+  <text x="1100" y="409" class="t">2. revision ≤ loaded? ignore</text>
+  <text x="1100" y="430" class="t">3. fetch artifact, verify SHA-256, warm up, swap</text>
+  <text x="1100" y="451" class="t">4. pick route: sha256(deployment:routingKey) % 10000</text>
+  <text x="1100" y="472" class="t">5. ONNX Runtime scores; shadow runs on a copy</text>
+  <text x="1100" y="493" class="t">6. batch-write evidence; heartbeat every 5 s</text>
+  <text x="1100" y="530" class="labs">autoscaled on CPU / latency; a new node syncs itself</text>
+
+  <rect x="1060" y="660" width="500" height="84" rx="12" class="box"/>
+  <text x="1080" y="690" class="h">Clients</text>
+  <text x="1080" y="712" class="t">POST /predict { features, routingKey }  →  { score, version }</text>
+
+  <!-- ============ Arrows ============ -->
+  <!-- training -> object storage -->
+  <path d="M300,140 C 600,60 900,60 1058,140" class="a"/>
+  <text x="948" y="150" class="labs">upload weights</text>
+  <!-- training -> model_versions (register) -->
+  <path d="M300,190 L402,190" class="a"/>
+  <text x="312" y="182" class="labs">register</text>
+
+  <!-- control plane -> deployments -->
+  <path d="M300,360 L402,360" class="a"/>
+  <text x="306" y="352" class="labs">1 update</text>
+  <!-- control plane reads inference_log -->
+  <path d="M300,410 C 340,410 360,480 402,480" class="a-dash"/>
+
+  <!-- monitor -> inference_log and alerts -->
+  <path d="M300,530 C 350,530 360,500 402,500" class="a-dash"/>
+  <path d="M300,575 L402,580" class="a"/>
+  <text x="318" y="568" class="labs">alerts</text>
+
+  <!-- labels -> outcomes -->
+  <path d="M300,700 L402,672" class="a"/>
+
+  <!-- change stream: deployments -> serving node -->
+  <path d="M918,320 C 1000,320 1010,400 1078,400" class="a-push"/>
+  <text x="950" y="420" class="lab" fill="#00684a">change stream</text>
+  <text x="950" y="436" class="labs">push on commit</text>
+
+  <!-- node fetch artifact -->
+  <path d="M1500,338 L1500,212" class="a"/>
+  <text x="1404" y="250" class="labs">fetch + verify</text>
+  <!-- node reads model_versions -->
+  <path d="M1078,370 C 1000,370 990,200 918,200" class="a-dash"/>
+
+  <!-- node -> inference_log -->
+  <path d="M1078,480 C 1000,480 990,482 918,482" class="a"/>
+  <text x="944" y="470" class="labs">evidence</text>
+  <!-- node -> serving_nodes -->
+  <path d="M1078,515 C 1000,515 990,580 918,580" class="a"/>
+  <text x="948" y="604" class="labs">heartbeat</text>
+
+  <!-- clients <-> node -->
+  <path d="M1250,658 L1250,556" class="a-req"/>
+  <path d="M1380,556 L1380,658" class="a-req"/>
+  <text x="1260" y="614" class="lab" fill="#2a78d6">request</text>
+  <text x="1390" y="614" class="lab" fill="#2a78d6">answer</text>
+
+  <!-- legend -->
+  <g transform="translate(40,816)">
+    <line x1="0" y1="8" x2="36" y2="8" class="a-push"/><text x="46" y="12" class="labs">push (change stream)</text>
+    <line x1="210" y1="8" x2="246" y2="8" class="a"/><text x="256" y="12" class="labs">write</text>
+    <line x1="320" y1="8" x2="356" y2="8" class="a-dash"/><text x="366" y="12" class="labs">read / aggregate</text>
+    <line x1="500" y1="8" x2="536" y2="8" class="a-req"/><text x="546" y="12" class="labs">request path</text>
+  </g>
+</svg>
+</body></html>

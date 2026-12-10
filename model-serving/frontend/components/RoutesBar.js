@@ -1,7 +1,7 @@
 import { bps, roleColor, roleOf } from "../lib/format";
 
 export function RoutesBar({ routes, compact = false, flowing = false }) {
-  const live = (routes || []).filter((r) => r.mode === "live");
+  const live = (routes || []).filter((r) => r.mode !== "shadow");
   const shadow = (routes || []).find((r) => r.mode === "shadow");
   if (live.length === 0) return <p className="empty">Nothing is serving yet. Promote a version below.</p>;
   return (

@@ -21,13 +21,16 @@ def bucket_for(deployment_id: str, routing_key: str) -> int:
 
 
 def pick_route(deployment_id: str, routes: list, routing_key: str):
-    """routes: objects/dicts with .mode/.weight (or ["mode"]/["weight"])."""
+    """routes: objects/dicts with .mode/.weight (or ["mode"]/["weight"]).
+
+    Modes: primary | canary answer requests; shadow never does.
+    """
     bucket = bucket_for(deployment_id, routing_key)
     acc = 0
     for r in routes:
         mode = r["mode"] if isinstance(r, dict) else r.mode
         weight = r["weight"] if isinstance(r, dict) else r.weight
-        if mode != "live":
+        if mode not in ("primary", "canary"):  # a shadow never answers
             continue
         acc += weight
         if bucket < acc:

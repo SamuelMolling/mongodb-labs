@@ -13,7 +13,7 @@
  */
 import { tuning, psiBand } from "../src/config.js";
 import {
-  validateRoutes, routesForPromotion, routesForCanary, routesForShadow, bucketFor, pickRoute,
+  validateRoutes, routesForPromotion, routesForCanary, routesForShadow, bucketFor, pickRoute, roleIn,
 } from "../src/routing.js";
 import { psi, alignBins, binIndex, buildDriftPipeline, summarizeDrift, OUT_OF_RANGE } from "../src/drift.js";
 import { buildMetricsPipeline, buildAccuracyPipeline } from "../src/observe.js";
@@ -51,45 +51,55 @@ const C = "cccccccccccccccccccccccc";
 section("route validation");
 /* ========================================================================== */
 
+const P = (v, w) => ({ versionId: v, weight: w, mode: "primary" });
+const K = (v, w) => ({ versionId: v, weight: w, mode: "canary" });
+const S = (v) => ({ versionId: v, weight: 0, mode: "shadow" });
+
 ok("empty routes are valid (a model with nothing deployed yet)", validateRoutes([]).length === 0);
-ok("100% on one version is valid", validateRoutes([{ versionId: A, weight: 10000, mode: "live" }]).length === 0);
-ok("live weights must sum to 10,000",
-  validateRoutes([{ versionId: A, weight: 9000, mode: "live" }]).some((e) => e.includes("sum")));
+ok("a primary at 100% is valid", validateRoutes([P(A, 10000)]).length === 0);
+ok("primary + canary must sum to 10,000", validateRoutes([P(A, 9000)]).some((e) => e.includes("sum")));
 ok("fractional weights are rejected (basis points are integers)",
-  validateRoutes([{ versionId: A, weight: 9999.5, mode: "live" }, { versionId: B, weight: 0.5, mode: "live" }]).length > 0);
-ok("a shadow route must carry weight 0",
-  validateRoutes([{ versionId: A, weight: 10000, mode: "live" }, { versionId: B, weight: 1, mode: "shadow" }]).length > 0);
-ok("the same version cannot appear twice",
-  validateRoutes([{ versionId: A, weight: 5000, mode: "live" }, { versionId: A, weight: 5000, mode: "live" }]).length > 0);
-ok("at most one shadow",
-  validateRoutes([{ versionId: A, weight: 10000, mode: "live" }, { versionId: B, weight: 0, mode: "shadow" },
-    { versionId: C, weight: 0, mode: "shadow" }]).length > 0);
+  validateRoutes([P(A, 9999.5), K(B, 0.5)]).length > 0);
+ok("a shadow route must carry weight 0", validateRoutes([P(A, 10000), { ...S(B), weight: 1 }]).length > 0);
+ok("the same version cannot appear twice", validateRoutes([P(A, 5000), K(A, 5000)]).length > 0);
+ok("two primaries are rejected", validateRoutes([P(A, 5000), P(B, 5000)]).some((e) => e.includes("primary")));
+ok("at most one shadow", validateRoutes([P(A, 10000), S(B), S(C)]).length > 0);
+ok("a canary without a primary is rejected", validateRoutes([K(A, 10000)]).length > 0);
+ok("the old mode \"live\" is rejected", validateRoutes([{ versionId: A, weight: 10000, mode: "live" }]).length > 0);
 
 /* ========================================================================== */
 section("route builders");
 /* ========================================================================== */
 
-const withShadow = [{ versionId: A, weight: 10000, mode: "live" }, { versionId: C, weight: 0, mode: "shadow" }];
+const vA = { _id: A, version: 1 }, vB = { _id: B, version: 2 }, vC = { _id: C, version: 3 };
+const withShadow = [{ ...P(A, 10000), version: 1 }, { ...S(C), version: 3 }];
 
-let r = routesForCanary(withShadow, A, B, 1000);
-ok("canary 10%: production 9000, canary 1000", r[0].weight === 9000 && r[1].weight === 1000);
+let r = routesForCanary(withShadow, vB, 1000);
+ok("canary 10%: primary 9000, canary 1000", r[0].mode === "primary" && r[0].weight === 9000 &&
+  r[1].mode === "canary" && r[1].weight === 1000);
+ok("routes carry the version number (immutable, safe to copy)", r[1].version === 2);
 ok("canary keeps an unrelated shadow", r.some((x) => x.mode === "shadow" && x.versionId === C));
 ok("canary result validates", validateRoutes(r).length === 0, validateRoutes(r));
-ok("canary at 0 removes the canary", routesForCanary(r, A, null, 0).filter((x) => x.mode === "live").length === 1);
+ok("canary at 0 removes the canary", routesForCanary(r, null, 0).filter((x) => x.mode !== "shadow").length === 1);
 ok(`canary above ${tuning.maxCanaryWeight} is refused -- finish with promote()`,
-  throws(() => routesForCanary(withShadow, A, B, 10000)));
-ok("canary drops a shadow of the same version",
-  !routesForCanary(withShadow, A, C, 500).some((x) => x.mode === "shadow"));
+  throws(() => routesForCanary(withShadow, vB, 10000)));
+ok("the primary cannot be its own canary", throws(() => routesForCanary(withShadow, vA, 500)));
+ok("canary drops a shadow of the same version", !routesForCanary(withShadow, vC, 500).some((x) => x.mode === "shadow"));
+ok("no canary before there is a primary", throws(() => routesForCanary([], vB, 500)));
 
-r = routesForPromotion(r, B);
-ok("promotion: target at 100%, canary gone", r[0].versionId === B && r[0].weight === 10000 &&
-  r.filter((x) => x.mode === "live").length === 1);
+r = routesForPromotion(r, vB);
+ok("promotion: target is the primary at 100%, canary gone",
+  r[0].versionId === B && r[0].mode === "primary" && r[0].weight === 10000 && !r.some((x) => x.mode === "canary"));
 ok("promotion keeps an unrelated shadow", r.some((x) => x.mode === "shadow"));
-ok("promoting the shadowed version drops its shadow route",
-  !routesForPromotion(withShadow, C).some((x) => x.mode === "shadow"));
+ok("promoting the shadowed version drops its shadow route", !routesForPromotion(withShadow, vC).some((x) => x.mode === "shadow"));
 
-ok("shadow cannot be a live version", throws(() => routesForShadow(withShadow, A)));
+ok("shadow cannot be a live version", throws(() => routesForShadow(withShadow, vA)));
 ok("shadow null removes the shadow", routesForShadow(withShadow, null).length === 1);
+
+const depForRoles = { routes: [P(A, 9000), K(B, 1000), S(C)], previous: { versionId: "dddddddddddddddddddddddd", version: 0 } };
+ok("roles: primary -> production, canary, shadow, previous, none",
+  [A, B, C, "dddddddddddddddddddddddd", "eeeeeeeeeeeeeeeeeeeeeeee"].map((id) => roleIn(depForRoles, id)).join() ===
+    "production,canary,shadow,previous,");
 
 /* ========================================================================== */
 section("deterministic assignment");
@@ -106,12 +116,12 @@ ok("salting: a different deployment id gives a different bucket",
   bucketFor("other/prod", "user-1") !== bucketFor("churn-classifier/prod", "user-1"));
 
 const dep = { _id: "churn-classifier/prod", routes: [
-  { versionId: A, weight: 9000, mode: "live" }, { versionId: B, weight: 1000, mode: "live" }] };
+  { versionId: A, weight: 9000, mode: "primary" }, { versionId: B, weight: 1000, mode: "canary" }] };
 let toB = 0;
 for (let i = 0; i < 20000; i++) if (pickRoute(dep, `user-${i}`).versionId === B) toB++;
 ok(`10% canary gets ~10% of users (${(toB / 200).toFixed(2)}%)`, toB > 1800 && toB < 2200);
 
-const grown = { ...dep, routes: [{ versionId: A, weight: 7500, mode: "live" }, { versionId: B, weight: 2500, mode: "live" }] };
+const grown = { ...dep, routes: [{ versionId: A, weight: 7500, mode: "primary" }, { versionId: B, weight: 2500, mode: "canary" }] };
 let stayed = true;
 for (let i = 0; i < 5000; i++) {
   const k = `user-${i}`;
@@ -174,10 +184,14 @@ section("schema");
 
 ok("version validator requires an sha256 of 64 hex chars",
   versionValidator.$jsonSchema.properties.artifact.properties.sha256.pattern === "^[a-f0-9]{64}$");
-ok("deployment validator checks the weight sum with $expr", !!deploymentValidator.$and[1].$expr);
-const partial = regularIndexes.model_versions.find((i) => i.options.name === "one_production_per_model");
-ok("partial unique index: unique on modelId where stage = production",
-  partial?.options.unique === true && partial.options.partialFilterExpression.stage === "production");
+const expr = JSON.stringify(deploymentValidator.$and[1].$expr);
+ok("deployment validator checks the weight sum with $expr", expr.includes("$reduce"));
+ok("versions carry no stage: the deployment is the only source of truth",
+  !versionValidator.$jsonSchema.required.includes("stage") && !versionValidator.$jsonSchema.properties.stage);
+ok("no partial unique index needed any more",
+  !regularIndexes.model_versions.some((i) => i.options.partialFilterExpression));
+ok("deployment validator: at most one primary, enforced by $expr", expr.includes('"primary"') && expr.includes("$lte"));
+ok("deployment validator: history is bounded", deploymentValidator.$and[0].$jsonSchema.properties.history.maxItems === tuning.historyKept);
 ok("serving_nodes has a TTL on lastSeen",
   regularIndexes.serving_nodes.some((i) => i.key.lastSeen === 1 && i.options.expireAfterSeconds > 0));
 ok("inference_log is created as a time series with ts/meta and a TTL",

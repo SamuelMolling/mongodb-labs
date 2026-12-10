@@ -33,15 +33,13 @@ async function versionIdOf(n) {
   return String(v._id);
 }
 
-async function show(dep) {
-  const ids = dep.routes.map((r) => r.versionId);
-  const vs = await getDB().collection(Collections.versions).find({ _id: { $in: ids } }).toArray();
-  const label = (id) => `v${vs.find((v) => String(v._id) === String(id))?.version ?? "?"}`;
+function show(dep) {
   console.log(`${dep._id}  revision ${dep.revision}`);
   if (dep.routes.length === 0) console.log("  (no routes)");
   for (const r of dep.routes) {
-    console.log(`  ${r.mode.padEnd(6)} ${label(r.versionId).padEnd(5)} ${(r.weight / 100).toFixed(2).padStart(6)}%`);
+    console.log(`  ${r.mode.padEnd(8)} v${String(r.version).padEnd(4)} ${(r.weight / 100).toFixed(2).padStart(6)}%`);
   }
+  if (dep.previous) console.log(`  rollback would restore v${dep.previous.version}`);
 }
 
 try {
@@ -69,7 +67,7 @@ try {
     });
   } else usage();
 
-  await show(dep);
+  show(dep);
 } catch (e) {
   console.error(`\x1b[31m✗ ${e.message}\x1b[0m`);
   process.exitCode = 1;

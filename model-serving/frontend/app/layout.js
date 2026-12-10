@@ -8,7 +8,7 @@ const mono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-mono", displ
 export const metadata = {
   title: "Model serving on MongoDB",
   description:
-    "Deploy, version and serve ML models on MongoDB Atlas: transactional promotion, change-stream propagation, time series evidence, drift checks",
+    "Deploy, version and serve ML models on MongoDB Atlas: single-document atomic promotion, change-stream propagation, time series evidence, drift checks",
 };
 
 export default function RootLayout({ children }) {
